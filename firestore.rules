@@ -1,0 +1,151 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /**
+     * CORE PHILOSOPHY
+     * This ruleset implements a robust "Public Read, Restricted Write" model designed for an environmental 
+     * advocacy platform. It prioritizes information accessibility while strictly controlling data 
+     * modifications through administrative roles and verified authorship.
+     *
+     * DATA STRUCTURE
+     * The database follows a flat, top-level collection structure for core entities (Rivers, News, 
+     * Calls to Action, Resources, Authors, and Tags). This architecture supports efficient global 
+     * listings and simplifies query patterns.
+     *
+     * KEY SECURITY DECISIONS
+     * 1. Public Accessibility: All content collections are publicly readable to facilitate awareness 
+     *    and search engine indexing.
+     * 2. Role-Based Access Control (RBAC): Administrative privileges are managed via a dedicated 
+     *    '/roles_admin' collection. The existence of a user's UID in this collection grants global 
+     *    write access.
+     * 3. Ownership via Denormalization: News Articles and Resources include an 'authorId' field. 
+     *    Rules use this field to authorize creators to manage their own content without secondary 
+     *    lookups.
+     * 4. Self-Management: Author profiles are secured such that the document ID matches the 
+     *    Firebase Auth UID, allowing authors to manage their own biographies.
+     *
+     * DENORMALIZATION FOR AUTHORIZATION
+     * To avoid high-latency 'get()' calls, 'authorId' is persisted on NewsArticle and Resource 
+     * documents. This allows immediate validation of ownership during write requests.
+     */
+
+    // --- Global Helper Functions ---
+
+    /** @description Checks if the user is authenticated with Firebase Auth. */
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /** @description Checks if the current user has a document in the admin roles collection. */
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/roles_admin/$(request.auth.uid));
+    }
+
+    /** @description Checks if the provided ID matches the authenticated user's UID. */
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    /** @description Checks if the authenticated user is the author of the existing document. */
+    function isExistingAuthor() {
+      return isSignedIn() && resource.data.authorId == request.auth.uid;
+    }
+
+    /** @description Validates that the authorId in the incoming data matches the authenticated user. */
+    function isNewAuthor() {
+      return isSignedIn() && request.resource.data.authorId == request.auth.uid;
+    }
+
+    // --- Collection Rules ---
+
+    /**
+     * @description Internal administrative role mapping. Locked from client-side direct access.
+     * @path /roles_admin/{userId}
+     * @allow None (Used only for backend-side existence checks in rules).
+     * @deny (get, list, create, update, delete) if requested by any client.
+     * @principle Database Access Control (DBAC) via structural existence.
+     */
+    match /roles_admin/{userId} {
+      allow read, write: if false;
+    }
+
+    /**
+     * @description Public river profiles containing ecological data and history.
+     * @path /rivers/{riverId}
+     * @allow (get, list) for any user; (create, update, delete) if user is admin.
+     * @deny (create, update, delete) if user is not an admin.
+     * @principle Role-based write access for shared reference data.
+     */
+    match /rivers/{riverId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    /**
+     * @description News articles regarding river defense. Feed mechanism.
+     * @path /newsArticles/{newsArticleId}
+     * @allow (get, list) for anyone; (create) if admin or authorId matches; (update, delete) if admin or author.
+     * @deny (update, delete) if user is not the original author or an admin.
+     * @principle Verified authorship via denormalized ownership field.
+     */
+    match /newsArticles/{newsArticleId} {
+      allow get, list: if true;
+      allow create: if isAdmin() || isNewAuthor();
+      allow update: if resource != null && (isAdmin() || (isExistingAuthor() && request.resource.data.authorId == resource.data.authorId));
+      allow delete: if resource != null && (isAdmin() || isExistingAuthor());
+    }
+
+    /**
+     * @description Interactive calls to action (petitions, volunteering).
+     * @path /callsToAction/{callToActionId}
+     * @allow (get, list) for any user; (create, update, delete) if user is admin.
+     * @deny (write) if user lacks admin privileges.
+     * @principle Restricts high-impact organizational actions to verified admins.
+     */
+    match /callsToAction/{callToActionId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    /**
+     * @description Educational guides and documentation.
+     * @path /resources/{resourceId}
+     * @allow (get, list) for anyone; (create) if admin or authorId matches; (update, delete) if admin or author.
+     * @deny (update) if attempting to change the original authorId.
+     * @principle Relational integrity through immutable ownership fields.
+     */
+    match /resources/{resourceId} {
+      allow get, list: if true;
+      allow create: if isAdmin() || isNewAuthor();
+      allow update: if resource != null && (isAdmin() || (isExistingAuthor() && request.resource.data.authorId == resource.data.authorId));
+      allow delete: if resource != null && (isAdmin() || isExistingAuthor());
+    }
+
+    /**
+     * @description Global tags for categorization and search.
+     * @path /tags/{tagId}
+     * @allow (get, list) for any user; (create, update, delete) if user is admin.
+     * @deny (write) if user is a standard author or anonymous visitor.
+     * @principle Centralized taxonomy management via admin roles.
+     */
+    match /tags/{tagId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    /**
+     * @description Profiles for individual authors or organizations.
+     * @path /authors/{authorId}
+     * @allow (get, list) for anyone; (create, update) if UID matches authorId or admin.
+     * @deny (update) if a user tries to modify a profile that is not their own.
+     * @principle Path-based identity verification for profile management.
+     */
+    match /authors/{authorId} {
+      allow get, list: if true;
+      allow create: if isAdmin() || isOwner(authorId);
+      allow update: if resource != null && (isAdmin() || isOwner(authorId));
+      allow delete: if resource != null && isAdmin();
+    }
+  }
+}
